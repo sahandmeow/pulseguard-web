@@ -7,16 +7,17 @@ function panel(id, title, ...children) {
 
 function profilePanel() {
   const name = h("input", { value: state.me.name, maxlength: 80, autocomplete: "name", required: true });
+  const alias = h("input", { value: state.me.leaderboard_name || "", maxlength: 40 });
   const msg = h("div", { class: "form-msg", aria: { live: "polite" } });
   const btn = h("button", { type: "submit", class: "btn btn-primary" }, t("account.save"));
   return panel("profile", t("account.profile"),
     h("form", { class: "stack", onsubmit: async (e) => {
       e.preventDefault();
-      const ok = await busy(btn, msg, () => api("/api/account/profile", { method: "POST", body: { name: name.value.trim() } }), t("account.saved"));
-      if (ok) state.me.name = name.value.trim();
+      const ok = await busy(btn, msg, () => api("/api/account/profile", { method: "POST", body: { name: name.value.trim(), leaderboard_name: alias.value.trim() } }), t("account.saved"));
+      if (ok) { state.me.name = name.value.trim(); state.me.leaderboard_name = alias.value.trim(); }
     } },
     field(t("account.username"), h("input", { value: state.me.username, readonly: true, autocomplete: "username" })),
-    field(t("account.name"), name), msg, btn));
+    field(t("account.name"), name), field(t("account.alias"), alias), msg, btn));
 }
 
 function choice(name, legend, options, current, onChange) {
@@ -126,17 +127,43 @@ function deletePanel() {
     } }, field(t("account.delete_confirm"), pw), msg, btn));
 }
 
+function emailPanel() {
+  const email = h("input", { type: "email", value: state.me.email || "", autocomplete: "email", required: true });
+  const password = h("input", { type: "password", autocomplete: "current-password", required: true });
+  const msg = h("div", { class: "form-msg", aria: { live: "polite" } });
+  const btn = h("button", { type: "submit", class: "btn btn-secondary" }, t("email.send"));
+  return panel("email", t("email.title"),
+    h("p", { class: "muted" }, state.me.email_verified ?
+      t("email.verified") : t("email.legacy")),
+    h("form", { class: "stack", onsubmit: async e => {
+      e.preventDefault();
+      const result = await busy(btn, msg, () => api("/api/account/email", { method: "POST",
+        body: { email: email.value.trim(), password: password.value } }));
+      password.value = "";
+      if (result?.verification_required) {
+        sessionStorage.setItem("pg.emailChallenge", result.challenge);
+        sessionStorage.setItem("pg.emailHint", result.email_hint);
+        navigate("/verify");
+      }
+    } }, field(t("email.address"), email), field(t("account.current"), password), msg, btn));
+}
+
 export async function accountPage() {
   let extra;
   try { extra = await Promise.all([thresholdsPanel(), Promise.resolve(keysPanel()), securityPanel()]); }
   catch (error) { extra = [notice("error", errorText(error))]; }
   const [thresholds, keys, security] = extra;
   const tocItems = [["thresholds", "account.thresholds"], ["keys", "account.keys"], ["data", "account.data"], ["display", "account.display"],
-    ["profile", "account.profile"], ["password", "account.password"], ["security", "account.security"]];
+    ["profile", "account.profile"], ["email", "email.title"], ["password", "account.password"], ["security", "account.security"]];
   const page = h("div", { class: "page" },
     h("header", { class: "page-head" }, h("h1", null, t("account.title"))),
     h("nav", { class: "toc", aria: { label: t("account.title") } }, tocItems.map(([id, key]) => h("a", { href: `#${id}` }, t(key)))),
-    thresholds, keys, dataPanel(), displayPanel(), profilePanel(), passwordPanel(), security, deletePanel());
+    thresholds, keys, dataPanel(), displayPanel(), profilePanel(), emailPanel(),
+    state.me.demo ? panel("password", t("account.password"),
+      h("p", { class: "muted" }, state.lang === "nl" ?
+        "Het wachtwoord van een demo-account kan alleen door de beheerder worden gewijzigd." :
+        "Only the administrator can change a demo account password.")) : passwordPanel(),
+    security, state.me.demo ? null : deletePanel());
   if (location.hash) requestAnimationFrame(() => document.querySelector(location.hash)?.scrollIntoView());
   return page;
 }

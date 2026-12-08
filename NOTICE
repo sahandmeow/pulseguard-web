@@ -1,0 +1,8 @@
+PulseGuard
+Copyright 2026 Tobias ter Brugge and contributors.
+
+This distribution includes original software and documentation licensed under the Apache License, Version 2.0. A copy of that licence is in LICENSE. Preserve this notice and the copyright notices when redistributing code under the Apache licence.
+
+Third-party components have separate licence notices. The bundled Atkinson Hyperlegible fonts have OFL notices in static/fonts/. The Lucide-credited settings icon in static/js/core.js has separate licence terms; see THIRD_PARTY_NOTICES.txt. Some Lucide icons are Feather-derived and retain the Feather MIT notice.
+
+This notice does not grant rights in any trademark, brand name or third-party logo. Confirm the owners and permissions for static/img/ assets before publishing or redistributing them.

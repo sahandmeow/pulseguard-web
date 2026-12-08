@@ -1,0 +1,9 @@
+# Local environment and data (the venv lives one folder up)
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+.env
+.pulseguard_secret_key

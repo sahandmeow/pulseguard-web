@@ -14,6 +14,8 @@ function notificationText(n) {
   }
   if (n.kind === "milestone") return t("notifications.milestone", { title: milestoneTitle(payload.title) });
   if (n.kind === "care_granted") return t("notifications.care_granted", { name: payload.name });
+  if (n.kind === "friend_request") return t("notifications.friend_request", { name: payload.name });
+  if (n.kind === "friend_response") return t(payload.accepted ? "notifications.friend_accepted" : "notifications.friend_declined", { name: payload.name });
   return typeof payload === "string" ? payload : n.message;
 }
 
@@ -70,16 +72,71 @@ export async function adminPage() {
     h("tbody", null, data.users.map((u) => h("tr", null,
       h("th", { scope: "row" }, u.name, u.is_admin ? h("span", { class: "pill" }, " admin") : null), h("td", null, u.username),
       h("td", null, u.last_login_at ? when(u.last_login_at) : t("admin.never")),
-      h("td", null, u.is_admin ? null : h("button", { type: "button", class: "btn btn-small btn-secondary", onclick: async (e) => {
+      h("td", null, !u.is_demo ? null : h("button", { type: "button", class: "btn btn-small btn-secondary", onclick: async (e) => {
         const result = await busy(e.currentTarget, userMsg, () => api(`/api/admin/users/${u.id}/reset-password`, { method: "POST" }));
         if (result) mount(userMsg, h("div", { class: "code-box", role: "status" }, h("p", null, t("admin.temp_pw", { name: u.name })), h("p", { class: "code mono" }, result.temporary_password)));
       } }, t("admin.reset"))))))));
 
+  const smtpHost = h("input", { value: data.mail.host, required: true, maxlength: 253, autocomplete: "off" });
+  const smtpPort = h("select", null, [465, 587].map(n => h("option", { value: n, selected: n === data.mail.port },
+    n === 465 ? "465 (SSL)" : "587 (STARTTLS)")));
+  const smtpPassword = h("input", { type: "password", autocomplete: "new-password",
+    placeholder: data.mail.configured ? "Leave blank to keep saved password" : "" });
+  const smtpMsg = h("div", { class: "form-msg", aria: { live: "polite" } });
+  const smtpBtn = h("button", { type: "submit", class: "btn btn-primary" }, t("email.save_smtp"));
+  const smtpTest = h("input", { type: "email", placeholder: "you@example.com" });
+  const smtpPanel = h("section", { class: "panel" },
+    h("h2", null, t("email.smtp_settings")),
+    h("p", { class: "muted" }, t("email.smtp_help")),
+    h("form", { class: "stack", onsubmit: async e => {
+      e.preventDefault();
+      const ok = await busy(smtpBtn, smtpMsg, () => api("/api/admin/mail", { method: "POST",
+        body: { host: smtpHost.value.trim(), port: Number(smtpPort.value), password: smtpPassword.value } }),
+        t("account.saved"));
+      if (ok) smtpPassword.value = "";
+    } }, field(t("email.smtp_host"), smtpHost), field(t("email.smtp_port"), smtpPort),
+      field(t("email.smtp_password"), smtpPassword), smtpMsg, smtpBtn),
+    field(t("email.test_address"), smtpTest),
+    h("button", { type: "button", class: "btn btn-secondary", onclick: async e => {
+      await busy(e.currentTarget, smtpMsg, () => api("/api/admin/mail/test", { method: "POST",
+        body: { email: smtpTest.value.trim() } }), t("email.test_sent"));
+    } }, t("email.test_button")));
+
+  const demos = await api("/api/admin/demos");
+  const demoMsg = h("div", { class: "form-msg", aria: { live: "polite" } });
+  const demoCards = demos.accounts.map((u) => {
+    const input = {};
+    for (const name of ["date", "steps", "sleep", "water", "bpm"]) {
+      input[name] = h("input", { type: name === "date" ? "date" : "number",
+        step: name === "date" || name === "steps" || name === "bpm" ? undefined : "0.1",
+        value: name === "date" ? todayIso() : "" });
+    }
+    const entryForm = h("form", { class: "stack", onsubmit: async e => {
+      e.preventDefault();
+      const body = { date: input.date.value };
+      for (const key of ["steps", "sleep", "water", "bpm"]) if (input[key].value !== "") body[key] = Number(input[key].value);
+      try { await api(`/api/admin/demos/${u.id}/entries`, { method: "POST", body }); navigate("/admin", { replace: true }); }
+      catch (err) { mount(demoMsg, notice("error", errorText(err))); }
+    } }, h("div", { class: "grid-2" }, ...Object.entries(input).map(([key, el]) => field(key, el))),
+      h("button", { type: "submit", class: "btn btn-primary" }, t("nav.log")));
+    return h("section", { class: "panel" }, h("h3", null, `${u.name} (${u.username})`), entryForm,
+      h("ul", { class: "rows" }, u.entries.map(entry => h("li", { class: "row" },
+        h("span", null, `${entry.entry_date} · ${entry.source} · ${entry.steps || 0} steps`),
+        h("button", { type: "button", class: "btn btn-small btn-danger", onclick: async () => {
+          if (!window.confirm("Delete this demo entry?")) return;
+          try { await api(`/api/admin/demos/${u.id}/entries/${entry.id}`, { method: "DELETE" });
+            navigate("/admin", { replace: true });
+          } catch (err) { mount(demoMsg, notice("error", errorText(err))); }
+        } }, "Delete")))));
+  });
   return h("div", { class: "page" },
     h("header", { class: "page-head" }, h("h1", null, t("admin.title"))),
     h("section", { class: "panel" }, h("h2", null, t("admin.daily")), daily),
     h("section", { class: "panel" }, h("h2", null, t("admin.milestone_add")), milestone),
-    h("section", { class: "panel" }, h("h2", null, t("admin.users")), userMsg, users));
+    smtpPanel,
+    h("section", { class: "panel" }, h("h2", null, t("admin.users")), userMsg, users),
+    h("h2", null, state.lang === "nl" ? "Demo-accounts beheren" : "Manage demo accounts"),
+    demoMsg, demoCards);
 }
 
 // ---------- privacy ----------
@@ -87,7 +144,8 @@ export function privacyPage() {
   return h("article", { class: "page prose" },
     h("h1", null, t("privacy.title")),
     ["p1", "p2", "p3", "p4"].map((k) => h("p", null, t(`privacy.${k}`))),
-    h("p", { class: "muted small" }, t("privacy.version", { v: "2026-11-04" })),
+    h("p", null, t("privacy.retention")),
+    h("p", { class: "muted small" }, t("privacy.version", { v: "2026-11-24" })),
     h("p", null, h("a", { href: state.me ? "/" : "/signup" }, t("common.back"))));
 }
 

@@ -18,6 +18,11 @@ from werkzeug.security import generate_password_hash
 from . import config
 
 
+def today_utc() -> date:
+    """Calendar days follow stored UTC timestamps, independent of the server timezone."""
+    return datetime.now(timezone.utc).date()
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
 
@@ -93,7 +98,7 @@ def normalise_date(value):
     try:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).date().isoformat()
     except ValueError:
-        return date.today().isoformat()
+        return today_utc().isoformat()
 
 
 def make_friend_code(connection):
@@ -112,11 +117,16 @@ def legacy_fill(connection, table: str, values: dict) -> dict:
     info = column_info(connection, table)
     if table == "entries":
         if "date" in info and "date" not in values:
-            values["date"] = values.get("entry_date") or date.today().isoformat()
+            values["date"] = values.get("entry_date") or today_utc().isoformat()
         if "created" in info and "created" not in values:
             values["created"] = values.get("created_at") or utc_now()
     if table == "notifications" and "type" in info and "type" not in values:
         values["type"] = values.get("kind") or "general"
+    if table == "long_term_quests":
+        if "name" in info and "name" not in values:
+            values["name"] = values.get("title") or "Quest"
+        if "xp" in info and "xp" not in values:
+            values["xp"] = values.get("reward", 0)
     return values
 
 
@@ -153,6 +163,16 @@ def _ensure_friend_links(connection):
         legacy_name = f"friend_links_legacy_{suffix}"
     connection.execute(f"ALTER TABLE friend_links RENAME TO {legacy_name}")
     _ensure_friend_links(connection)
+    legacy = table_columns(connection, legacy_name)
+    for a, b in (("user_id", "friend_id"), ("user_a", "user_b"), ("user1_id", "user2_id"),
+                 ("from_user_id", "to_user_id"), ("owner_id", "friend_id")):
+        if {a, b} <= legacy:
+            connection.execute(
+                f"""INSERT OR IGNORE INTO friend_links(user_low,user_high,requested_by,status,created_at)
+                    SELECT MIN({a},{b}), MAX({a},{b}), {a}, 'accepted', ?
+                    FROM {legacy_name} WHERE {a} IS NOT NULL AND {b} IS NOT NULL AND {a}!={b}""",
+                (utc_now(),))
+            break
 
 
 def _legacy_health_quest(connection):
@@ -191,7 +211,7 @@ def _legacy_health_quest(connection):
         ).fetchall():
             connection.execute("UPDATE entries SET entry_date=? WHERE id=?",
                                (normalise_date(row["old_date"] or row["created_at"]), row["id"]))
-    connection.execute("UPDATE entries SET entry_date=? WHERE entry_date IS NULL OR entry_date=''", (date.today().isoformat(),))
+    connection.execute("UPDATE entries SET entry_date=? WHERE entry_date IS NULL OR entry_date=''", (today_utc().isoformat(),))
     connection.execute("UPDATE entries SET source='human' WHERE source IS NULL OR source=''")
     connection.execute("UPDATE entries SET created_at=? WHERE created_at IS NULL OR created_at=''", (utc_now(),))
 
@@ -236,6 +256,7 @@ def _legacy_health_quest(connection):
     connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_achievement_once ON achievements(user_id, scope, achievement_key)")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_entries_user_date ON entries(user_id, entry_date)")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id)")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_friend_high ON friend_links(user_high)")
 
     for row in connection.execute("SELECT id FROM users WHERE friend_code IS NULL OR friend_code=''").fetchall():
         connection.execute("UPDATE users SET friend_code=? WHERE id=?", (make_friend_code(connection), row["id"]))
@@ -250,13 +271,14 @@ def _legacy_health_quest(connection):
     ]
     for title, metric, target, reward, category in defaults:
         if not connection.execute("SELECT 1 FROM long_term_quests WHERE title=?", (title,)).fetchone():
-            connection.execute("INSERT INTO long_term_quests(title,metric,target,reward,category,active) VALUES(?,?,?,?,?,1)",
-                               (title, metric, target, reward, category))
+            insert(connection, "long_term_quests", dict(title=title, metric=metric, target=target,
+                                                        reward=reward, category=category, active=1))
 
 
 def _pulseguard_v2(connection):
     """New in PulseGuard 2.0. Additive only."""
     for definition in (
+        "is_demo INTEGER NOT NULL DEFAULT 0",
         "session_version INTEGER NOT NULL DEFAULT 0",
         "language TEXT NOT NULL DEFAULT 'nl'",
         "theme TEXT NOT NULL DEFAULT 'system'",
@@ -265,9 +287,24 @@ def _pulseguard_v2(connection):
         "consent_version TEXT",
         "must_change_password INTEGER NOT NULL DEFAULT 0",
         "last_login_at TEXT",
+        "leaderboard_name TEXT",
     ):
         add_column(connection, "users", definition)
 
+    # Keep historical demo accounts reusable; never create a second administrator.
+    connection.execute("UPDATE users SET is_demo=1, must_change_password=0 "
+                       "WHERE username IN ('demo_ava','demo_sam')")
+    connection.execute("CREATE TABLE IF NOT EXISTS migration_marks(name TEXT PRIMARY KEY,done_at TEXT NOT NULL)")
+    if not connection.execute("SELECT 1 FROM migration_marks WHERE name='legacy_admin_demo_friends'").fetchone():
+        admin = connection.execute("SELECT id FROM users WHERE username='admin'").fetchone()
+        if admin:
+            admin_id = admin["id"]
+            connection.execute(
+                """UPDATE users SET is_demo=1,must_change_password=0
+                   WHERE id IN (SELECT CASE WHEN user_low=? THEN user_high ELSE user_low END
+                                FROM friend_links WHERE status='accepted' AND (user_low=? OR user_high=?))
+                   AND id<>?""", (admin_id,admin_id,admin_id,admin_id))
+        connection.execute("INSERT INTO migration_marks(name,done_at) VALUES('legacy_admin_demo_friends',?)", (utc_now(),))
     connection.executescript(
         """
         CREATE TABLE IF NOT EXISTS api_keys(
@@ -324,13 +361,25 @@ def _pulseguard_v2(connection):
         CREATE TABLE IF NOT EXISTS rate_limits(key TEXT PRIMARY KEY, window_start REAL NOT NULL, count INTEGER NOT NULL);
         """
     )
-    add_column(connection, "medications", "times TEXT")  # JSON list of "HH:MM" dose times (reminders)
+    add_column(connection, "medications", "times TEXT")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_meds_user ON medications(user_id)")  # JSON list of "HH:MM" dose times (reminders)
 
     # Audit log is append-only at the database level too.
     connection.executescript(
         """
-        CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
-        BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+        DROP TRIGGER IF EXISTS audit_no_update;
+        CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit_log
+        WHEN NOT (
+            NEW.id=OLD.id AND NEW.action=OLD.action
+            AND NEW.created_at=OLD.created_at AND NEW.detail IS OLD.detail
+            AND (NEW.user_id IS OLD.user_id OR NEW.user_id IS NULL)
+            AND (NEW.actor_id IS OLD.actor_id OR NEW.actor_id IS NULL)
+            AND (NEW.ip IS OLD.ip OR NEW.ip IS NULL)
+        )
+        BEGIN SELECT RAISE(ABORT, 'audit content is immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log
+        WHEN datetime(OLD.created_at) >= datetime('now','-365 days')
+        BEGIN SELECT RAISE(ABORT, 'recent audit log is append-only'); END;
         """
     )
 
@@ -349,21 +398,21 @@ def _pulseguard_v2(connection):
 
 
 def _bootstrap_admin(connection):
+    admin = connection.execute("SELECT id FROM users WHERE is_admin=1 ORDER BY id LIMIT 1").fetchone()
+    if admin:
+        return
     admin = connection.execute("SELECT id FROM users WHERE username='admin'").fetchone()
     if admin:
         connection.execute("UPDATE users SET is_admin=1 WHERE id=?", (admin["id"],))
         return
     password = os.environ.get("INITIAL_ADMIN_PASSWORD")
-    generated = not password
-    if generated:
-        password = secrets.token_urlsafe(14)
+    if not password:
+        raise RuntimeError("Set INITIAL_ADMIN_PASSWORD before bootstrapping a new database")
     connection.execute(
         """INSERT INTO users(name,username,password_hash,created_at,is_admin,friend_code,must_change_password)
            VALUES(?,?,?,?,1,?,1)""",
         ("Administrator", "admin", generate_password_hash(password), utc_now(), make_friend_code(connection)),
     )
-    if generated:
-        print(f"[pulseguard] Created admin account 'admin' with one-time password: {password}  (change it at first login)", flush=True)
 
 
 def _goals_v3(connection):
@@ -376,8 +425,8 @@ def _goals_v3(connection):
     connection.execute("CREATE TABLE IF NOT EXISTS migration_marks(name TEXT PRIMARY KEY, done_at TEXT NOT NULL)")
     for title, target in (("Check-in first week", 7), ("Check-in month", 30)):
         if not connection.execute("SELECT 1 FROM long_term_quests WHERE title=?", (title,)).fetchone():
-            connection.execute("INSERT INTO long_term_quests(title,metric,target,reward,category,active) VALUES(?,?,?,?,?,1)",
-                               (title, "checkins", target, target, "Check-ins"))
+            insert(connection, "long_term_quests", dict(title=title, metric="checkins", target=target,
+                                                        reward=target, category="Check-ins", active=1))
     if not connection.execute("SELECT 1 FROM migration_marks WHERE name='goals_v3_checkin_25_off'").fetchone():
         connection.execute("UPDATE long_term_quests SET active=0 WHERE title='Check-in starter' AND metric='checkins' AND target=25")
         connection.execute("INSERT INTO migration_marks(name, done_at) VALUES('goals_v3_checkin_25_off', ?)", (utc_now(),))
@@ -402,6 +451,75 @@ def _symptoms_v5(connection):
 def _entries_v6(connection):
     """Manual oxygen (2026-11-05): the Meting form accepts SpO2. Additive and idempotent."""
     add_column(connection, "entries", "spo2 REAL")
+    add_column(connection, "entries", "client_id TEXT")
+    connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_client_id ON entries(user_id,client_id) WHERE client_id IS NOT NULL")
+
+
+def _email_v7(connection):
+    add_column(connection, "users", "email TEXT")
+    add_column(connection, "users", "email_verified_at TEXT")
+    connection.executescript("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_user_verified_email
+            ON users(email) WHERE email IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS mail_settings (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            host TEXT NOT NULL, port INTEGER NOT NULL,
+            password_ciphertext TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS email_challenges (
+            id INTEGER PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+            user_id INTEGER, username TEXT, name TEXT, password_hash TEXT,
+            email TEXT NOT NULL, purpose TEXT NOT NULL,
+            code_hash TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+            expires_at TEXT NOT NULL, created_at TEXT NOT NULL,
+            language TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_email_challenges_user
+            ON email_challenges(user_id, purpose);
+        CREATE INDEX IF NOT EXISTS idx_email_challenges_username
+            ON email_challenges(username, purpose);
+    """)
+
+
+def check_orphans(connection) -> dict[str, int]:
+    """Log orphaned per-account records; never silently delete health data."""
+    import logging
+    tables = ("entries", "notifications", "achievements", "readings", "alerts",
+              "symptom_logs", "mood_logs", "medication_logs", "medications",
+              "thresholds", "api_keys", "api_requests", "email_challenges")
+    counts = {}
+    for table in tables:
+        if "user_id" not in table_columns(connection, table):
+            continue
+        count = connection.execute(
+            f"SELECT COUNT(*) FROM {table} t LEFT JOIN users u ON u.id=t.user_id "
+            "WHERE t.user_id IS NOT NULL AND u.id IS NULL").fetchone()[0]
+        if count:
+            counts[table] = count
+    if counts:
+        logging.warning("Orphaned PulseGuard rows (not removed): %s", counts)
+    return counts
+
+
+
+def assert_insert_compatibility(connection) -> None:
+    """Fail before serving traffic if historical NOT NULL fields are not supplied by our insert helper."""
+    provided = {
+        "users": {"name", "username", "password_hash", "created_at", "friend_code", "language",
+                  "email", "email_verified_at", "consent_at", "consent_version", "last_login_at", "is_admin",
+                  "must_change_password"},
+        "entries": {"user_id", "entry_date", "entry_time", "steps", "sleep", "water", "weight",
+                    "bpm", "spo2", "notes", "source", "created_at", "date", "created", "client_id"},
+        "notifications": {"user_id", "kind", "type", "message", "reference", "created_at"},
+        "long_term_quests": {"title", "name", "metric", "target", "reward", "xp", "category", "active", "description"},
+    }
+    for table, supplied in provided.items():
+        missing = [row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
+                   if row["notnull"] and row["dflt_value"] is None and not row["pk"]
+                   and row["name"] not in supplied]
+        if missing:
+            raise RuntimeError(f"Unsupported legacy schema: {table} requires {', '.join(missing)}")
+
 
 
 def migrate(path: str | None = None) -> None:
@@ -416,7 +534,10 @@ def migrate(path: str | None = None) -> None:
         _api_v4(connection)
         _symptoms_v5(connection)
         _entries_v6(connection)
+        _email_v7(connection)
         _bootstrap_admin(connection)
+        assert_insert_compatibility(connection)
+        check_orphans(connection)
         connection.commit()
     except Exception:
         connection.rollback()

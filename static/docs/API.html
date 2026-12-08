@@ -31,7 +31,7 @@ curl -X POST <span data-origin>https://&lt;uw-site&gt;</span>/api/v1/readings \
 <li><strong>Alerts:</strong> readings from the last 6 hours are checked against the user&#x27;s own limits; old backfill never raises alerts.</li>
 <li><code>errors</code> lists <code>{ &quot;index&quot;, &quot;error&quot; }</code> per rejected item, e.g. <code>out_of_range_bpm</code>, <code>ts_in_future</code>, <code>unknown_fields</code>.</li>
 </ul><h2><code>POST /entries</code> (Health Quest compatible)</h2>
-<p>Unchanged payload: <code>date</code>, <code>time</code>, <code>steps</code>, <code>sleep</code>, <code>water</code>, <code>weight</code>, <code>bpm</code>, <code>notes</code>. A <code>bpm</code> value is also stored as a reading.</p>
+<p>Provide a stable <code>client_id</code> (letters, digits, hyphen or underscore; up to 80 characters) for every retryable upload. The same user and client_id is saved only once; retries return <code>duplicate: true</code>. Omitting client_id creates a new entry each time.</p><p>Payload: <code>date</code>, <code>time</code>, <code>steps</code>, <code>sleep</code>, <code>water</code>, <code>weight</code>, <code>bpm</code>, <code>notes</code>. A <code>bpm</code> value is also stored as a reading.</p>
 <h2>Errors</h2>
 <p><code>401 invalid_api_key</code> · <code>413 batch_too_large</code> · <code>429 rate_limited</code> · <code>400 invalid_json</code>.</p>
 <hr>

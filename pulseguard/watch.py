@@ -7,6 +7,7 @@ are in `readings` already.
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 
 from flask import Blueprint, g, jsonify, request
 
@@ -29,9 +30,12 @@ def _authenticate():
         return None
     connection = get_db()
     row = connection.execute(
-        "SELECT k.id key_id, k.user_id FROM api_keys k JOIN users u ON u.id=k.user_id "
+        "SELECT k.id key_id, k.user_id, k.last_used_at, u.consent_at FROM api_keys k JOIN users u ON u.id=k.user_id "
         "WHERE k.key_hash=? AND k.revoked_at IS NULL", (hash_token(token),)).fetchone()
-    if row:
+    if row and (not row["last_used_at"] or row["last_used_at"] < (
+            health.now_utc() - timedelta(minutes=5)).isoformat()):
+        if connection.in_transaction:
+            raise RuntimeError("API authentication must run outside a write transaction")
         connection.execute("UPDATE api_keys SET last_used_at=? WHERE id=?", (utc_now(), row["key_id"]))
         connection.commit()
     return row
@@ -82,6 +86,8 @@ def _guard():
         if not rate_limit(f"v1:badkey:{request.remote_addr}", 30, 300):
             return None, (jsonify(error="too_many_requests"), 429)
         return None, (jsonify(error="invalid_api_key"), 401)
+    if not key["consent_at"]:
+        return None, _reply(key, {"error": "consent_required"}, 403, error="consent_required")
     # ~1 request per minute is the expected rate; allow bursts for catch-up uploads.
     if not rate_limit(f"v1:key:{key['key_id']}", PER_HOUR, 3600):
         return None, _reply(key, {"error": "too_many_requests"}, 429, error="too_many_requests")
@@ -131,7 +137,7 @@ def legacy_entries():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return _reply(key, {"error": "invalid_json"}, 400, error="invalid_json")
-    allowed = {"date", "time", "steps", "sleep", "water", "weight", "bpm", "notes"}
+    allowed = {"date", "time", "steps", "sleep", "water", "weight", "bpm", "notes", "client_id"}
     fields = {"fields": ",".join(sorted(k for k in payload if k in allowed)) or None}
     if set(payload) - allowed:
         return _reply(key, {"error": "unknown_fields"}, 400, error="unknown_fields", summary=fields)
@@ -140,4 +146,6 @@ def legacy_entries():
             result = health.store_entry(connection, key["user_id"], payload, "api")
     except ValueError as exc:
         return _reply(key, {"error": str(exc)}, 400, error=str(exc), summary=fields)
-    return _reply(key, {"ok": True, **result}, 200, result={"accepted": 1}, summary=fields)
+    return _reply(key, {"ok": True, **result}, 200,
+                  result={"accepted": 0 if result.get("duplicate") else 1,
+                          "duplicates": 1 if result.get("duplicate") else 0}, summary=fields)

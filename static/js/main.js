@@ -1,11 +1,12 @@
 import { h, t, api, mount, icon, state, applyPrefs, effectiveTheme, watchLink, $ } from "./core.js";
-import { loginPage, signupPage, forcedPasswordPage } from "./pages/auth.js";
+import { loginPage, signupPage, forcedPasswordPage, verifyPage, forgotPage, resetPage, consentPage } from "./pages/auth.js";
 import { homePage } from "./pages/home.js";
 import { trendsPage } from "./pages/trends.js";
 import { logPage } from "./pages/log.js";
 import { goalsPage } from "./pages/goals.js";
 import { historyPage } from "./pages/history.js";
 import { sharingPage } from "./pages/sharing.js";
+import { friendsPage, leaderboardsPage } from "./pages/friends.js";
 import { accountPage } from "./pages/account.js";
 import { notificationsPage, adminPage, privacyPage, reportPage } from "./pages/misc.js";
 import { presentPage } from "./pages/present.js";
@@ -14,7 +15,7 @@ import { developerPage } from "./pages/developer.js";
 import { startReminderLoop } from "./reminders.js";
 
 const root = document.getElementById("app");
-const PUBLIC = new Set(["/login", "/signup", "/privacy", "/home"]);
+const PUBLIC = new Set(["/login", "/signup", "/verify", "/privacy", "/home", "/forgot-password", "/reset-password"]);
 
 // Loggen is the primary action: a header button on desktop, the floating button on phones.
 const TABS = [
@@ -25,6 +26,8 @@ const TABS = [
   ["/sharing", "sharing", "users"],
 ];
 const MORE = [
+  ["/friends", "friends", "users"],
+  ["/leaderboards", "leaderboards", "target"],
   ["/notifications", "notifications", "bell"],
   ["/report", "report", "doc"],
   ["/api", "api", "key"],
@@ -43,9 +46,10 @@ function routeFor(path) {
   }
   return {
     "/": () => homePage({}), "/trends": () => trendsPage({}), "/log": logPage, "/goals": goalsPage,
-    "/history": () => historyPage({}), "/sharing": sharingPage, "/account": accountPage,
+    "/history": () => historyPage({}), "/sharing": sharingPage,
+    "/friends": friendsPage, "/leaderboards": leaderboardsPage, "/account": accountPage,
     "/notifications": notificationsPage, "/admin": adminPage, "/report": () => reportPage({}), "/privacy": privacyPage,
-    "/login": loginPage, "/signup": signupPage, "/presentatie": presentPage, "/home": landingPage, "/api": developerPage,
+    "/login": loginPage, "/signup": signupPage, "/verify": verifyPage, "/forgot-password": forgotPage, "/reset-password": resetPage, "/presentatie": presentPage, "/home": landingPage, "/api": developerPage,
   }[path];
 }
 
@@ -176,6 +180,7 @@ export async function render({ live = false } = {}) {
   let content;
   try {
     if (state.me?.must_change_password && path !== "/privacy") content = await forcedPasswordPage();
+    else if (state.me && !state.me.consent && path !== "/privacy") content = consentPage();
     else content = view ? await view() : h("section", { class: "panel" }, h("h1", null, "404"));
   } catch (error) {
     content = h("section", { class: "panel" }, h("h1", null, t("common.error")), h("p", null, String(error?.code || "")));

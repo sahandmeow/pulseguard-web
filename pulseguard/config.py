@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import os
 import secrets
+import logging
+import time
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.2.0"
 
 # Same variable name as Health Quest, so the systemd unit keeps working.
 DB_PATH = os.environ.get("HEALTH_QUEST_DB") or os.environ.get("PULSEGUARD_DB") or os.path.join(BASE_DIR, "health_quest.db")
 
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "false").lower() == "true"
 TRUST_PROXY = os.environ.get("TRUST_PROXY", "0") == "1"
+PUBLIC_ORIGINS = {origin.strip().rstrip("/") for origin in os.environ.get("PUBLIC_ORIGINS", "").split(",") if origin.strip()}
 DEBUG = os.environ.get("FLASK_DEBUG", "0") == "1"
 
 SESSION_ABSOLUTE_HOURS = 12
@@ -39,7 +42,19 @@ def load_secret_key() -> str:
     except FileNotFoundError:
         pass
     value = secrets.token_urlsafe(48)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        for _ in range(10):
+            with open(path, "r", encoding="ascii") as handle:
+                existing = handle.read().strip()
+            if len(existing) >= 32:
+                return existing
+            time.sleep(0.1)
+        raise RuntimeError("SECRET_KEY_FILE exists but is empty or too short")
     with os.fdopen(fd, "w", encoding="ascii") as handle:
         handle.write(value)
+        handle.flush()
+        os.fsync(handle.fileno())
+    logging.warning("Generated a local SECRET_KEY; configure SECRET_KEY in the systemd environment file")
     return value

@@ -23,7 +23,7 @@ def create_app(db_path: str | None = None) -> Flask:
     app = Flask(__name__, static_folder=f"{config.BASE_DIR}/static", template_folder=f"{config.BASE_DIR}/templates")
     app.secret_key = config.load_secret_key()
     app.config.update(
-        SESSION_COOKIE_NAME="pg_session",
+        SESSION_COOKIE_NAME="__Host-session" if config.COOKIE_SECURE else "pg_session",
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=config.COOKIE_SECURE,
@@ -34,7 +34,7 @@ def create_app(db_path: str | None = None) -> Flask:
         SEND_FILE_MAX_AGE_DEFAULT=None,
     )
     if config.TRUST_PROXY:
-        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=0)
 
     migrate()
 

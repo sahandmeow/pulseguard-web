@@ -10,10 +10,10 @@ from . import config
 bp = Blueprint("pages", __name__)
 
 SPA_ROUTES = ["/", "/home", "/api", "/presentatie", "/trends", "/log", "/goals", "/history", "/sharing", "/account", "/notifications",
-              "/admin", "/report", "/privacy", "/login", "/signup", "/care/<int:owner_id>", "/care/<int:owner_id>/report",
+              "/admin", "/friends", "/leaderboards", "/report", "/privacy", "/login", "/signup", "/verify", "/forgot-password", "/reset-password", "/care/<int:owner_id>", "/care/<int:owner_id>/report",
               "/care/<int:owner_id>/trends", "/care/<int:owner_id>/history"]
 
-OLD_ROUTES = {"/quests": "/goals", "/badges": "/goals", "/checkins": "/history", "/friends": "/sharing", "/leaderboards": "/",
+OLD_ROUTES = {"/quests": "/goals", "/badges": "/goals", "/checkins": "/history",
               "/welkom": "/home"}  # the landing page moved to /home
 
 

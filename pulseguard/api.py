@@ -4,13 +4,16 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
+import secrets
+import sqlite3
 from datetime import date, datetime, timedelta
 
-from flask import Blueprint, Response, abort, g, jsonify, request, session
+from flask import Blueprint, Response, abort, g, jsonify, request, session, current_app
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from . import config, health
-from .db import get_db, insert, make_friend_code, utc_now, write_tx
+from . import config, health, mailer, email_auth
+from .db import get_db, insert, make_friend_code, utc_now, write_tx, today_utc
 from .security import (
     admin_required, audit, client_ip, current_user, hash_token, json_body, login_required, new_token, num,
     password_problem, rate_limit, reset_limit, start_session, text, too_many,
@@ -26,6 +29,7 @@ def public_user(row) -> dict:
         "id": row["id"], "name": row["name"], "username": row["username"], "admin": bool(row["is_admin"]),
         "language": row["language"], "theme": row["theme"], "text_size": row["text_size"],
         "must_change_password": bool(row["must_change_password"]), "consent": bool(row["consent_at"]),
+        "demo": bool(row["is_demo"]), "leaderboard_name": row["leaderboard_name"], "email": row["email"], "email_verified": bool(row["email_verified_at"]),
     }
 
 
@@ -38,7 +42,7 @@ def bad_request(error):
 
 @bp.post("/signup")
 def signup():
-    payload = json_body({"name", "username", "password", "consent", "language"})
+    payload = json_body({"name", "username", "password", "consent", "language", "email"})
     if not rate_limit(f"signup:ip:{client_ip()}", 5, 3600):
         return too_many()
     name = text(payload.get("name"), 80, "name", required=True)
@@ -51,19 +55,77 @@ def signup():
         abort(400, problem)
     if payload.get("consent") is not True:
         abort(400, "consent_required")
+    email = email_value(payload.get("email"))
     language = payload.get("language") if payload.get("language") in LANGS else "nl"
+    if not rate_limit(f"signup:mail:{hash_token(email)}", 4, 3600):
+        return too_many()
     connection = get_db()
-    with write_tx():
-        if connection.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
-            abort(400, "username_taken")
-        user_id = insert(connection, "users", {
-            "name": name, "username": username, "password_hash": generate_password_hash(password),
-            "created_at": utc_now(), "friend_code": make_friend_code(connection), "language": language,
-            "consent_at": utc_now(), "consent_version": config.CONSENT_VERSION, "last_login_at": utc_now(),
-        })
-        audit("account.created", user_id, user_id, {"consent_version": config.CONSENT_VERSION})
-    start_session(connection.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone())
+    existing_email = connection.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone()
+    if existing_email:
+        if mailer.configured(connection):
+            try:
+                mailer.send_notice(email, "PulseGuard signup attempt",
+                    "Someone tried to register with this email address. If that was not you, no action is needed.")
+            except Exception:
+                current_app.logger.exception("Signup notice delivery failed")
+        return jsonify(verification_required=True, challenge=secrets.token_urlsafe(32),
+                       email_hint=email[0] + "***@" + email.rsplit("@", 1)[1])
+    return email_auth.create("signup", email, username=username, name=name,
+                             password_hash=generate_password_hash(password), language=language)
+
+
+@bp.post("/password/forgot")
+def forgot_password():
+    payload = json_body({"email"})
+    email = email_value(payload.get("email"))
+    if not rate_limit(f"reset:ip:{client_ip()}", 5, 3600):
+        return too_many()
+    if not rate_limit(f"reset:mail:{hash_token(email)}", 3, 3600):
+        return jsonify(ok=True)
+    row = get_db().execute(
+        "SELECT id FROM users WHERE email=? AND email_verified_at IS NOT NULL AND is_demo=0",
+        (email,)).fetchone()
+    if row and mailer.configured():
+        response = email_auth.create("reset", email, user_id=row["id"])
+        if not isinstance(response, tuple):
+            return jsonify(ok=True, challenge=response.get_json().get("challenge"))
+    return jsonify(ok=True, challenge=secrets.token_urlsafe(32))
+
+
+@bp.post("/password/reset")
+def reset_password():
+    payload = json_body({"challenge", "code", "password"})
+    if not rate_limit(f"reset:verify:{client_ip()}", 20, 3600):
+        return too_many()
+    token = str(payload.get("challenge") or "")[:128]
+    code = str(payload.get("code") or "")
+    if not re.fullmatch(r"[0-9]{6}", code):
+        return jsonify(error="invalid_code"), 400
+    challenge, error = email_auth.consume(token, code)
+    if error or challenge["purpose"] != "reset":
+        return jsonify(error=error or "invalid_code"), 400
+    connection = get_db()
+    user = connection.execute("SELECT * FROM users WHERE id=?", (challenge["user_id"],)).fetchone()
+    if not user or user["is_demo"]:
+        return jsonify(error="account_gone"), 410
+    password = str(payload.get("password") or "")
+    problem = password_problem(password, user["username"])
+    if problem:
+        abort(400, problem)
+    with write_tx() as c:
+        if not c.execute("DELETE FROM email_challenges WHERE id=? AND attempts<5",
+                         (challenge["id"],)).rowcount:
+            return jsonify(error="invalid_code"), 400
+        c.execute("UPDATE users SET password_hash=?,session_version=session_version+1,must_change_password=0 WHERE id=?",
+                  (generate_password_hash(password), user["id"]))
+        audit("password.reset", user["id"], user["id"], connection=c)
+    try:
+        mailer.send_notice(user["email"], "PulseGuard password changed",
+                           "Your PulseGuard password was changed. If this wasn't you, contact the administrator.")
+    except Exception:
+        current_app.logger.exception("Password reset confirmation email failed")
     return jsonify(ok=True)
+
 
 
 @bp.post("/login")
@@ -81,17 +143,109 @@ def login():
         with write_tx():
             audit("login.failed", row["id"] if row else None, None, {"username_known": row is not None})
         return jsonify(error="invalid_credentials"), 401
-    reset_limit(f"login:acct:{username}")
+    # An outstanding challenge is binding: repeating the password cannot bypass email.
+    pending = connection.execute(
+        "SELECT expires_at FROM email_challenges WHERE user_id=? AND purpose='login' ORDER BY id DESC LIMIT 1",
+        (row["id"],)).fetchone()
+    pending_active = bool(pending and datetime.fromisoformat(pending["expires_at"]) > datetime.now().astimezone())
+    if pending_active:
+        session.clear()
+        if not mailer.configured(connection):
+            return jsonify(error="mail_not_configured"), 503
+        return email_auth.create("login", row["email"], user_id=row["id"])
+    if row["email_verified_at"] and row["email"] and mailer.configured(connection) and secrets.randbelow(5) == 0:
+        session.clear()
+        return email_auth.create("login", row["email"], user_id=row["id"])
     with write_tx():
         if password == config.LEGACY_DEFAULT_ADMIN_PASSWORD:
             connection.execute("UPDATE users SET must_change_password=1 WHERE id=?", (row["id"],))
         connection.execute("UPDATE users SET last_login_at=? WHERE id=?", (utc_now(), row["id"]))
         audit("login.ok", row["id"], row["id"])
     start_session(connection.execute("SELECT * FROM users WHERE id=?", (row["id"],)).fetchone())
+    reset_limit(f"login:acct:{username}")
     return jsonify(ok=True)
 
 
 DUMMY_HASH = generate_password_hash("timing-equaliser-not-a-real-password")
+
+
+def email_value(value):
+    email = str(value or "").strip().lower()
+    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        abort(400, "invalid_email")
+    return email
+
+
+@bp.post("/email/verify")
+def verify_email():
+    payload = json_body({"challenge", "code"})
+    token = str(payload.get("challenge") or "")[:128]
+    code = str(payload.get("code") or "")
+    if not rate_limit(f"verify:{client_ip()}", 20, 900):
+        return too_many()
+    if not re.fullmatch(r"[0-9]{6}", code):
+        return jsonify(error="invalid_code"), 400
+    challenge, error = email_auth.consume(token, code)
+    if error:
+        return jsonify(error=error), 400
+    if challenge["purpose"] == "email_change":
+        user = current_user()
+        if not user or user["id"] != challenge["user_id"]:
+            return jsonify(error="auth_required"), 401
+    try:
+        with write_tx() as connection:
+            deleted = connection.execute("DELETE FROM email_challenges WHERE id=? AND attempts<5",
+                                         (challenge["id"],)).rowcount
+            if not deleted:
+                abort(400, "invalid_code")
+            purpose = challenge["purpose"]
+            if purpose == "signup":
+                uid = insert(connection, "users", {
+                    "name": challenge["name"], "username": challenge["username"],
+                    "password_hash": challenge["password_hash"], "created_at": utc_now(),
+                    "friend_code": make_friend_code(connection), "language": challenge["language"],
+                    "email": challenge["email"], "email_verified_at": utc_now(),
+                    "consent_at": utc_now(), "consent_version": config.CONSENT_VERSION,
+                    "last_login_at": utc_now(),
+                })
+                audit("account.created", uid, uid, {"consent_version": config.CONSENT_VERSION})
+            elif purpose == "login":
+                uid = challenge["user_id"]
+                if not connection.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone():
+                    return jsonify(error="account_gone"), 410
+                connection.execute("UPDATE users SET last_login_at=? WHERE id=?", (utc_now(), uid))
+                audit("login.ok", uid, uid)
+            elif purpose == "reset":
+                return jsonify(error="invalid_code"), 400  # reset is consumed by /password/reset only
+            elif purpose == "email_change":
+                uid = challenge["user_id"]
+                connection.execute("UPDATE users SET email=?,email_verified_at=? WHERE id=?",
+                                   (challenge["email"], utc_now(), uid))
+                audit("email.changed", uid, uid)
+            else:
+                abort(400, "invalid_code")
+            row = connection.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    except sqlite3.IntegrityError:
+        return jsonify(error="username_or_email_taken"), 409
+    if challenge["purpose"] != "email_change":
+        start_session(row)
+        if challenge["purpose"] == "login":
+            reset_limit(f"login:acct:{row['username']}")
+    return jsonify(ok=True)
+
+
+@bp.post("/account/email")
+@login_required
+def change_email():
+    payload = json_body({"email", "password"})
+    if not check_password_hash(g.user["password_hash"], str(payload.get("password") or "")):
+        return jsonify(error="wrong_current_password"), 400
+    email = email_value(payload.get("email"))
+    if get_db().execute("SELECT 1 FROM users WHERE email=? AND id<>?", (email, g.user["id"])).fetchone():
+        return jsonify(error="username_or_email_taken"), 400
+    if not rate_limit(f"emailchange:{g.user['id']}", 3, 3600):
+        return too_many()
+    return email_auth.create("email_change", email, user_id=g.user["id"])
 
 
 @bp.post("/logout")
@@ -123,13 +277,30 @@ def ping():
 
 # ---------- account ----------
 
+@bp.post("/account/consent")
+@login_required
+def consent():
+    payload = json_body({"accept"})
+    if payload.get("accept") is not True:
+        abort(400, "consent_required")
+    with write_tx() as c:
+        c.execute("UPDATE users SET consent_at=?,consent_version=? WHERE id=? AND consent_at IS NULL",
+                  (utc_now(), config.CONSENT_VERSION, g.user["id"]))
+        audit("consent.accepted", g.user["id"], g.user["id"],
+              {"version": config.CONSENT_VERSION}, connection=c)
+    return jsonify(ok=True)
+
+
+
 @bp.post("/account/profile")
 @login_required
 def update_profile():
-    payload = json_body({"name", "language", "theme", "text_size"})
+    payload = json_body({"name", "leaderboard_name", "language", "theme", "text_size"})
     updates = {}
     if "name" in payload:
         updates["name"] = text(payload["name"], 80, "name", required=True)
+    if "leaderboard_name" in payload:
+        updates["leaderboard_name"] = text(payload["leaderboard_name"], 40, "leaderboard_name") or None
     for field, allowed in (("language", LANGS), ("theme", THEMES), ("text_size", SIZES)):
         if field in payload:
             if payload[field] not in allowed:
@@ -146,6 +317,8 @@ def update_profile():
 @login_required
 def change_password():
     payload = json_body({"current", "new"})
+    if g.user["is_demo"]:
+        return jsonify(error="demo_password_admin_only"), 403
     if not rate_limit(f"pwchange:{g.user['id']}", 10, 3600):
         return too_many()
     if not check_password_hash(g.user["password_hash"], str(payload.get("current") or "")):
@@ -182,6 +355,8 @@ def delete_account():
     payload = json_body({"password"})
     if g.user["is_admin"]:
         abort(400, "admin_cannot_delete")
+    if g.user["is_demo"]:
+        return jsonify(error="demo_account_admin_only"), 403
     if not check_password_hash(g.user["password_hash"], str(payload.get("password") or "")):
         return jsonify(error="wrong_current_password"), 400
     uid = g.user["id"]
@@ -192,9 +367,22 @@ def delete_account():
         connection.execute("DELETE FROM care_invites WHERE owner_id=?", (uid,))
         connection.execute("DELETE FROM care_grants WHERE owner_id=? OR caregiver_id=?", (uid, uid))
         connection.execute("DELETE FROM friend_links WHERE user_low=? OR user_high=?", (uid, uid))
+        connection.execute("DELETE FROM email_challenges WHERE user_id=? OR username=?", (uid, g.user["username"]))
+        connection.execute("DELETE FROM rate_limits WHERE key IN (?, ?, ?)",
+                           (f"login:acct:{g.user['username']}", f"emailchange:{uid}", f"reset:mail:{hash_token(g.user['email'] or '')}"))
+        connection.execute(
+            "UPDATE audit_log SET user_id=CASE WHEN user_id=? THEN NULL ELSE user_id END,"
+            " actor_id=CASE WHEN actor_id=? THEN NULL ELSE actor_id END, ip=NULL"
+            " WHERE user_id=? OR actor_id=?", (uid, uid, uid, uid))
         connection.execute("DELETE FROM users WHERE id=?", (uid,))
-        audit("account.deleted", uid, uid)  # no personal data in the record
+        audit("account.deleted", None, None, connection=connection)
     session.clear()
+    if g.user["email_verified_at"] and g.user["email"] and mailer.configured():
+        try:
+            mailer.send_notice(g.user["email"], "PulseGuard account deleted",
+                               "Your PulseGuard account and its health data were deleted.")
+        except Exception:
+            current_app.logger.exception("Account deletion confirmation email failed")
     return jsonify(ok=True)
 
 
@@ -203,7 +391,8 @@ def delete_account():
 def my_audit():
     rows = get_db().execute(
         "SELECT a.action, a.created_at, a.ip, a.actor_id, u.name actor_name FROM audit_log a "
-        "LEFT JOIN users u ON u.id=a.actor_id WHERE a.user_id=? ORDER BY a.id DESC LIMIT 100", (g.user["id"],)).fetchall()
+         "LEFT JOIN users u ON u.id=a.actor_id WHERE a.user_id=? AND a.created_at >= ? "
+        "ORDER BY a.id DESC LIMIT 100", (g.user["id"], g.user["created_at"])).fetchall()
     return jsonify(events=[dict(r) for r in rows])
 
 
@@ -332,9 +521,15 @@ def ack_alert(alert_id):
 @bp.get("/dashboard")
 @login_required
 def dashboard():
-    with write_tx() as connection:  # awards goals/milestones, so it writes
-        data = health.dashboard(connection, g.user["id"], award=True)
-        health.milestones(connection, g.user["id"], award=True)
+    connection = get_db()
+    # Read first: only take SQLite's single-writer lock when an award is actually due.
+    due = health.awards_due(connection, g.user["id"])
+    if due:
+        with write_tx() as connection:
+            data = health.dashboard(connection, g.user["id"], award=True)
+            health.milestones(connection, g.user["id"], award=True)
+    else:
+        data = health.dashboard(connection, g.user["id"], award=False)
     return jsonify(data)
 
 
@@ -349,7 +544,7 @@ def _history_args():
     if kind not in ("all", "checkins", "symptoms", "mood", "medication", "alerts"):
         abort(400, "invalid_type")
     try:
-        offset = max(0, min(int(request.args.get("offset", 0)), 5000))
+        offset = max(0, min(int(request.args.get("offset", 0)), 500))
     except ValueError:
         abort(400, "invalid_offset")
     return kind, offset
@@ -389,6 +584,8 @@ def goals():
 @login_required
 def add_entry():
     payload = json_body({"date", "time", "steps", "sleep", "water", "weight", "bpm", "spo2", "notes"})
+    if not rate_limit(f"entry:{g.user['id']}", 60, 3600):
+        return too_many()
     try:
         with write_tx() as connection:
             result = health.store_entry(connection, g.user["id"], payload, "human")
@@ -548,7 +745,7 @@ def read_notifications():
 
 def _period():
     try:
-        end = date.fromisoformat(request.args.get("end") or date.today().isoformat())
+        end = date.fromisoformat(request.args.get("end") or today_utc().isoformat())
         start = date.fromisoformat(request.args.get("start") or (end - timedelta(days=29)).isoformat())
     except ValueError:
         abort(400, "invalid_period")
@@ -631,7 +828,7 @@ def export_json():
     with write_tx():
         audit("export.json", uid, uid)
     return Response(json.dumps(data, ensure_ascii=False, indent=1), mimetype="application/json",
-                    headers={"Content-Disposition": f'attachment; filename="pulseguard-export-{date.today().isoformat()}.json"'})
+                    headers={"Content-Disposition": f'attachment; filename="pulseguard-export-{today_utc().isoformat()}.json"'})
 
 
 @bp.get("/report")
@@ -815,9 +1012,51 @@ def admin_config():
     selected = [r["quest_key"] for r in connection.execute("SELECT quest_key FROM daily_quest_choices ORDER BY id")]
     ltq = [dict(r) for r in connection.execute("SELECT * FROM long_term_quests ORDER BY category,target,id")]
     users = [dict(r) for r in connection.execute(
-        "SELECT id,name,username,created_at,last_login_at,is_admin,must_change_password FROM users ORDER BY id")]
-    return jsonify(pool=[{"key": q["key"], "xp": q["xp"], "needs": q["needs"]} for q in health.DAILY_POOL],
+        "SELECT id,name,username,created_at,last_login_at,is_admin,is_demo,must_change_password FROM users ORDER BY id")]
+    settings = mailer.settings(connection)
+    return jsonify(mail={"host": settings["host"], "port": settings["port"],
+                         "configured": bool(settings["password_ciphertext"])} if settings else
+                   {"host": "mail.pulseguard-technologies.nl", "port": 465, "configured": False},
+                   pool=[{"key": q["key"], "xp": q["xp"], "needs": q["needs"]} for q in health.DAILY_POOL],
                    selected=selected, ltq=ltq, users=users)
+
+
+@bp.post("/admin/mail")
+@admin_required
+def save_mail():
+    payload = json_body({"host", "port", "password"})
+    host = text(payload.get("host"), 253, "host", required=True).lower()
+    if host not in mailer.ALLOWED_SMTP_HOSTS:
+        abort(400, "invalid_host")
+    port = payload.get("port")
+    if port not in (465, 587):
+        abort(400, "invalid_port")
+    password = str(payload.get("password") or "")
+    current = mailer.settings()
+    if not password and not (current and current["password_ciphertext"]):
+        abort(400, "missing_password")
+    if len(password) > 256:
+        abort(400, "invalid_password")
+    encrypted = mailer.cipher().encrypt(password.encode()).decode() if password else current["password_ciphertext"]
+    with write_tx() as c:
+        c.execute("""INSERT INTO mail_settings(id,host,port,password_ciphertext) VALUES(1,?,?,?)
+                  ON CONFLICT(id) DO UPDATE SET host=excluded.host,port=excluded.port,
+                  password_ciphertext=excluded.password_ciphertext""", (host, port, encrypted))
+        audit("admin.mail_updated", None, g.user["id"])
+    return jsonify(ok=True)
+
+
+@bp.post("/admin/mail/test")
+@admin_required
+def test_mail():
+    email = email_value(json_body({"email"}).get("email"))
+    if not rate_limit(f"mailtest:{g.user['id']}", 5, 3600):
+        return too_many()
+    try:
+        mailer.send_code(email, mailer.new_code(), "SMTP test")
+    except Exception:
+        return jsonify(error="email_delivery_failed"), 503
+    return jsonify(ok=True)
 
 
 @bp.post("/admin/daily-goals")
@@ -858,10 +1097,196 @@ def admin_reset_password(user_id):
     import secrets
     temporary = secrets.token_urlsafe(12)
     with write_tx() as connection:
-        cursor = connection.execute(
-            "UPDATE users SET password_hash=?, must_change_password=1, session_version=session_version+1 WHERE id=? AND id<>?",
-            (generate_password_hash(temporary), user_id, g.user["id"]))
-        if not cursor.rowcount:
-            abort(404)
+        target = connection.execute("SELECT is_demo FROM users WHERE id=? AND id<>?",
+                                    (user_id, g.user["id"])).fetchone()
+        if not target or not target["is_demo"]:
+            return jsonify(error="demo_only"), 403
+        connection.execute(
+            "UPDATE users SET password_hash=?, must_change_password=0, session_version=session_version+1 WHERE id=?",
+            (generate_password_hash(temporary), user_id))
         audit("admin.password_reset", user_id, g.user["id"])
     return jsonify(temporary_password=temporary)
+
+# ---------- friends: XP visibility only; never expose health data here ----------
+
+def _xp(connection, user_id):
+    return int(connection.execute(
+        "SELECT COALESCE(SUM(xp),0) FROM achievements WHERE user_id=?", (user_id,)
+    ).fetchone()[0])
+
+
+@bp.get("/friends")
+@login_required
+def friends():
+    c = get_db()
+    uid = g.user["id"]
+    links = c.execute(
+        """SELECT f.user_low, f.user_high, f.requested_by, f.status,
+                  u.id, u.name, u.username, u.friend_code
+           FROM friend_links f JOIN users u
+             ON u.id=CASE WHEN f.user_low=? THEN f.user_high ELSE f.user_low END
+           WHERE f.user_low=? OR f.user_high=? ORDER BY f.created_at DESC""",
+        (uid, uid, uid)).fetchall()
+    return jsonify(code=g.user["friend_code"], friends=[
+        {"id": r["id"], "name": r["name"], "username": r["username"],
+         "friend_code": r["friend_code"] if r["status"] == "accepted" else None,
+         "xp": _xp(c, r["id"]) if r["status"] == "accepted" else None,
+         "status": r["status"], "incoming": r["status"] == "pending" and r["requested_by"] != uid}
+        for r in links])
+
+
+@bp.post("/friends")
+@login_required
+def request_friend():
+    code = text(json_body({"code"}).get("code"), 20, "code", required=True).upper()
+    if not rate_limit(f"friendreq:{g.user['id']}", 20, 3600):
+        return too_many()
+    with write_tx() as c:
+        other = c.execute("SELECT id,name FROM users WHERE friend_code=?", (code,)).fetchone()
+        if not other:
+            return jsonify(error="unknown_friend_code"), 404
+        uid, oid = g.user["id"], other["id"]
+        if uid == oid:
+            return jsonify(error="cannot_add_self"), 400
+        low, high = sorted((uid, oid))
+        old = c.execute("SELECT status FROM friend_links WHERE user_low=? AND user_high=?", (low,high)).fetchone()
+        if old:
+            return jsonify(error="friend_request_exists"), 409
+        c.execute("INSERT INTO friend_links(user_low,user_high,requested_by,status,created_at) VALUES(?,?,?,'pending',?)",
+                  (low, high, uid, utc_now()))
+        insert(c, "notifications", dict(user_id=oid, kind="friend_request",
+                  message=json.dumps({"name": g.user["name"]}), created_at=utc_now()))
+        audit("friend.request", oid, uid, connection=c)
+    return jsonify(ok=True)
+
+
+@bp.post("/friends/<int:user_id>/respond")
+@login_required
+def respond_friend(user_id):
+    decision = json_body({"accept"}).get("accept")
+    if not isinstance(decision, bool):
+        abort(400, "invalid_decision")
+    uid = g.user["id"]
+    low, high = sorted((uid, user_id))
+    with write_tx() as c:
+        row = c.execute("SELECT requested_by,status FROM friend_links WHERE user_low=? AND user_high=?",
+                        (low,high)).fetchone()
+        if not row or row["status"] != "pending" or row["requested_by"] == uid:
+            return jsonify(error="request_not_found"), 404
+        if decision:
+            c.execute("UPDATE friend_links SET status='accepted',responded_at=? WHERE user_low=? AND user_high=?",
+                      (utc_now(),low,high))
+        else:
+            c.execute("DELETE FROM friend_links WHERE user_low=? AND user_high=?", (low,high))
+        insert(c,"notifications",dict(user_id=user_id,kind="friend_response",
+                message=json.dumps({"name": g.user["name"], "accepted": decision}),
+                created_at=utc_now()))
+        audit("friend.respond", user_id, uid, {"accepted":decision}, connection=c)
+    return jsonify(ok=True)
+
+
+@bp.delete("/friends/<int:user_id>")
+@login_required
+def remove_friend(user_id):
+    uid = g.user["id"]
+    low,high = sorted((uid,user_id))
+    with write_tx() as c:
+        link = c.execute("SELECT status FROM friend_links WHERE user_low=? AND user_high=?",(low,high)).fetchone()
+        if not link:
+            return jsonify(error="friend_not_found"),404
+        other = c.execute("SELECT is_admin,is_demo FROM users WHERE id=?",(user_id,)).fetchone()
+        if g.user["is_demo"] and other and other["is_admin"]:
+            return jsonify(error="demo_admin_friendship"),403
+        c.execute("DELETE FROM friend_links WHERE user_low=? AND user_high=?",(low,high))
+        audit("friend.removed", user_id, uid, connection=c)
+    return jsonify(ok=True)
+
+
+@bp.get("/leaderboards")
+@login_required
+def leaderboards():
+    c = get_db()
+    uid = g.user["id"]
+    people = c.execute(
+        """SELECT u.id, u.name, u.username, COALESCE(SUM(a.xp),0) xp
+           FROM users u LEFT JOIN achievements a ON a.user_id=u.id
+           WHERE u.id=? OR EXISTS(
+              SELECT 1 FROM friend_links f
+              WHERE f.status='accepted'
+                AND ((f.user_low=? AND f.user_high=u.id)
+                  OR (f.user_high=? AND f.user_low=u.id)))
+           GROUP BY u.id ORDER BY xp DESC, u.id LIMIT 1000""", (uid,uid,uid)).fetchall()
+    global_people = c.execute(
+        """SELECT u.id,COALESCE(NULLIF(u.leaderboard_name,''),u.username) name,COALESCE(SUM(a.xp),0) xp
+           FROM users u LEFT JOIN achievements a ON a.user_id=u.id
+           WHERE u.leaderboard_opt_in=1
+           GROUP BY u.id ORDER BY xp DESC,u.id LIMIT 1000""").fetchall()
+    return jsonify(friends=[dict(p) for p in people], global_board=[dict(p) for p in global_people],
+                   opted_in=bool(g.user["leaderboard_opt_in"]))
+
+
+@bp.post("/leaderboards/opt-in")
+@login_required
+def leaderboard_opt():
+    value = json_body({"enabled"}).get("enabled")
+    if not isinstance(value,bool):
+        abort(400,"invalid_enabled")
+    with write_tx() as c:
+        c.execute("UPDATE users SET leaderboard_opt_in=? WHERE id=?", (int(value),g.user["id"]))
+        audit("leaderboard.opt_in",g.user["id"],g.user["id"],{"enabled":value},connection=c)
+    return jsonify(ok=True)
+
+
+@bp.delete("/entries/<int:entry_id>")
+@login_required
+def remove_entry(entry_id):
+    with write_tx() as c:
+        row = c.execute("SELECT user_id FROM entries WHERE id=?",(entry_id,)).fetchone()
+        if not row or row["user_id"] != g.user["id"]:
+            return jsonify(error="entry_not_found"),404
+        if g.user["is_demo"]:
+            return jsonify(error="demo_entry_admin_only"),403
+        c.execute("DELETE FROM entries WHERE id=?",(entry_id,))
+        audit("entry.deleted",g.user["id"],g.user["id"],connection=c)
+    return jsonify(ok=True)
+
+
+@bp.get("/admin/demos")
+@admin_required
+def admin_demos():
+    c = get_db()
+    accounts = c.execute("SELECT id,name,username FROM users WHERE is_demo=1 ORDER BY username").fetchall()
+    return jsonify(accounts=[{"id": u["id"], "name": u["name"], "username":u["username"],
+           "entries":[dict(r) for r in c.execute(
+                "SELECT id,entry_date,entry_time,source,steps,sleep,water,notes FROM entries WHERE user_id=? ORDER BY id DESC LIMIT 100",
+                (u["id"],)).fetchall()]} for u in accounts])
+
+
+@bp.post("/admin/demos/<int:user_id>/entries")
+@admin_required
+def admin_demo_entry(user_id):
+    payload = json_body({"date","time","steps","sleep","water","weight","bpm","spo2","notes"})
+    with write_tx() as c:
+        u = c.execute("SELECT 1 FROM users WHERE id=? AND is_demo=1",(user_id,)).fetchone()
+        if not u:
+            return jsonify(error="demo_not_found"),404
+        try:
+            result=health.store_entry(c,user_id,payload,"human")
+        except ValueError as error:
+            abort(400,str(error))
+        audit("admin.demo_entry",user_id,g.user["id"],connection=c)
+    return jsonify(ok=True,**result)
+
+
+@bp.delete("/admin/demos/<int:user_id>/entries/<int:entry_id>")
+@admin_required
+def admin_delete_demo_entry(user_id,entry_id):
+    with write_tx() as c:
+        u=c.execute("SELECT 1 FROM users WHERE id=? AND is_demo=1",(user_id,)).fetchone()
+        if not u:
+            return jsonify(error="demo_not_found"),404
+        cursor=c.execute("DELETE FROM entries WHERE id=? AND user_id=?",(entry_id,user_id))
+        if not cursor.rowcount:
+            return jsonify(error="entry_not_found"),404
+        audit("admin.demo_entry_deleted",user_id,g.user["id"],connection=c)
+    return jsonify(ok=True)

@@ -44,6 +44,8 @@ def audit(action: str, user_id=None, actor_id=None, detail=None, connection=None
 def rate_limit(key: str, limit: int, window_seconds: int) -> bool:
     """Fixed-window limiter stored in SQLite. Returns True when the request is allowed."""
     connection = get_db()
+    if connection.in_transaction:
+        raise RuntimeError("rate_limit must be called outside a write transaction")
     now = time.time()
     row = connection.execute("SELECT window_start, count FROM rate_limits WHERE key=?", (key,)).fetchone()
     if row is None or now - row["window_start"] >= window_seconds:
@@ -61,6 +63,8 @@ def rate_limit(key: str, limit: int, window_seconds: int) -> bool:
 
 def reset_limit(key: str) -> None:
     connection = get_db()
+    if connection.in_transaction:
+        raise RuntimeError("reset_limit must be called outside a write transaction")
     connection.execute("DELETE FROM rate_limits WHERE key=?", (key,))
     connection.commit()
 
@@ -84,7 +88,7 @@ def csrf_protect():
     if fetch_site and fetch_site not in ("same-origin", "none"):
         return jsonify(error="csrf"), 403
     origin = request.headers.get("Origin")
-    if origin and origin.rstrip("/") != request.host_url.rstrip("/"):
+    if origin and origin.rstrip("/") not in (config.PUBLIC_ORIGINS or {request.host_url.rstrip("/")}):
         return jsonify(error="csrf"), 403
     return None
 
@@ -132,6 +136,9 @@ def login_required(function):
             return jsonify(error="auth_required"), 401
         if user["must_change_password"] and request.endpoint not in ALLOWED_WHILE_PASSWORD_CHANGE:
             return jsonify(error="password_change_required"), 403
+        if not user["consent_at"] and request.endpoint not in (
+                "api.me", "api.consent", "api.logout", "api.change_password"):
+            return jsonify(error="consent_required"), 403
         return function(*args, **kwargs)
     return wrapped
 
@@ -179,6 +186,8 @@ def num(value, low: float, high: float, field: str, required: bool = False):
         if required:
             abort(400, f"missing_{field}")
         return None
+    if isinstance(value, bool):
+        abort(400, f"invalid_{field}")
     try:
         result = float(value)
     except (TypeError, ValueError):
@@ -220,10 +229,10 @@ def security_headers(response):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()"
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
     if config.COOKIE_SECURE:
-        # Start at one day (toolkit checklist); raise to 31536000 once HTTPS is confirmed stable.
-        response.headers["Strict-Transport-Security"] = "max-age=86400"
-    if request.path.startswith("/api/"):
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if request.path.startswith(("/api/", "/static/js/", "/static/css/")):
         response.headers["Cache-Control"] = "no-store"
     response.headers.pop("Server", None)
     return response

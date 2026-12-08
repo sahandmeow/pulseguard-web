@@ -1,4 +1,4 @@
-import { h, t, api, num, time, utc, locale, icon } from "../core.js";
+import { h, t, api, num, time, utc, locale, icon, state, mount, notice, errorText } from "../core.js";
 
 /** A symptom entry in words: the user's own text first, then any chosen ones ("Iets anders" is implied by own text). */
 export function symptomTitle(item) {
@@ -59,7 +59,13 @@ export async function historyPage({ careId }) {
         h("p", { class: "hist-title" }, h("strong", null, d.title), d.tag ? h("span", { class: "pill" }, d.tag) : null),
         d.text ? h("p", null, d.text) : null,
         d.note ? h("p", { class: "muted" }, d.note) : null),
-      h("span", { class: "hist-time muted" }, item.type === "checkin" ? (item.entry_time || "") : time(item.ts)));
+      h("span", { class: "hist-time muted" }, item.type === "checkin" ? (item.entry_time || "") : time(item.ts)),
+      !careId && item.type === "checkin" && !state.me?.demo ?
+        h("button", { type: "button", class: "btn btn-small btn-danger", onclick: async () => {
+          if (!window.confirm(state.lang === "nl" ? "Deze meting verwijderen?" : "Delete this entry?")) return;
+          try { await api(`/api/entries/${item.id}`, { method: "DELETE" }); navigate(path + location.search, { replace: true }); }
+          catch (e) { window.alert(errorText(e)); }
+        } }, state.lang === "nl" ? "Verwijderen" : "Delete") : null);
   };
   const list = h("div", { class: "stack" });
   // Items arrive newest first; append each into its day group, creating groups as new days appear.

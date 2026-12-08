@@ -1,8 +1,19 @@
 export default {
+  email: {
+    title: "Email verification", address: "Email address", code: "Six-digit code",
+    verify: "Verify code", send: "Send verification email",
+    sent: "Check your inbox for a code sent to", restart: "Code expired or lost? Start login or signup again.",
+    verified: "Verified email address.", legacy: "Add and verify an email to enable occasional sign-in codes.",
+    smtp_settings: "Outgoing verification email", smtp_help: "Sender: no-reply@pulseguard-technologies.nl. SMTP password is encrypted at rest and never shown again. Use an app-specific mailbox password. Configure SMTP before accepting signups.",
+    smtp_host: "SMTP host", smtp_port: "SMTP port", smtp_password: "Mailbox password",
+    save_smtp: "Save SMTP settings", test_address: "Test recipient email", test_button: "Send test email",
+    test_sent: "Test email sent."
+  },
+
   app: { name: "PulseGuard", tagline: "What your watch measures, in one place." },
   nav: {
     home: "Overview", trends: "Trends", log: "Log", goals: "Goals", history: "History",
-    sharing: "Sharing", account: "Account", notifications: "Notifications", admin: "Admin", report: "Doctor report",
+    friends: "Friends", leaderboards: "Leaderboards", sharing: "Sharing", account: "Account", notifications: "Notifications", admin: "Admin", report: "Doctor report",
     privacy: "Privacy", logout: "Log out", menu: "Menu", more: "More", main: "Main menu", skip: "Skip to content",
     present: "Presentation", landing: "About PulseGuard", api: "API",
     watch: "More about the watch", new_tab: "opens in a new tab",
@@ -208,6 +219,7 @@ export default {
     viewing: "You're viewing {name}'s data", read_only: "Read only", back: "Back to my overview",
   },
   account: {
+    alias: "Public leaderboard name (blank = username)",
     title: "Account", profile: "Profile", name: "Name", username: "Username", save: "Save", saved: "Saved.",
     display: "Display and language",
     password: "Password", current: "Current password", new: "New password", change: "Change password",
@@ -234,6 +246,7 @@ export default {
     "admin.password_reset": "Password reset by admin",
   },
   notifications: {
+    friend_request: "{name} sent you a friend request.", friend_accepted: "{name} accepted your request.", friend_declined: "{name} declined your request.",
     title: "Notifications", read_all: "Mark all as read", empty: "No notifications.", new: "New",
     alert: "{metric}: {value}", milestone: "Milestone reached: {title}", care_granted: "{name} can now view your data",
     friend_request: "Friend request (old feature)", general: "Notification",
@@ -269,6 +282,7 @@ export default {
     medical: "PulseGuard is not yet a certified medical device and does not diagnose. For chest pain, severe shortness of breath or fainting: call 112, or the emergency number where you are.",
   },
   auth: {
+    forgot: "Forgot password?", send_reset: "Send reset code", reset: "Reset password", reset_hint: "If this email is registered, enter the six-digit code sent to it.",
     login: "Log in", signup: "Create account", username: "Username", password: "Password", name: "Your name",
     no_account: "No account yet?", have_account: "Already have an account?",
     consent: "I consent to PulseGuard processing my health data to show it to me (and to people I invite).",
@@ -284,6 +298,16 @@ export default {
     today: "today", yesterday: "yesterday", to: "to", none: "—", save: "Save",
   },
   err: {
+    mail_not_configured: "Email verification is not configured yet. Contact the administrator.",
+    email_delivery_failed: "Could not send the email. Check the address or try again later.",
+    invalid_code: "Incorrect code. Check the six digits and try again.",
+    code_expired: "The code has expired. Start again to receive a new one.",
+    username_or_email_taken: "Username or email is already in use.",
+    invalid_email: "Enter a valid email address.",
+    wrong_current_password: "Current password is incorrect.",
+    missing_password: "Enter the mailbox password before saving.",
+    invalid_host: "Enter a valid SMTP host.",
+    invalid_port: "Choose port 465 or 587.",
     invalid_credentials: "Username or password is incorrect.",
     rate_limited: "Too many attempts. Wait a few minutes and try again.",
     consent_required: "Please give consent to continue.",
@@ -308,6 +332,7 @@ export default {
     out_of_range: "This value is outside the allowed range.",
   },
   privacy: {
+    accept: "I agree", consent_needed: "Please review and accept the privacy information to continue.", retention: "Unfinished signups and expired codes are deleted within a day after expiry. Read notifications: 90 days; unread notifications: 180 days. Audit records: 366 days (IP removed after 90 days). Raw device readings: 730 days.",
     title: "Privacy and your health data",
     p1: "PulseGuard processes health data: heart rate, blood oxygen, temperature, steps, sleep, mood, symptoms and medication. This is special-category personal data. We only process it with your explicit consent, and only to show it to you and to people you invite.",
     p2: "We sell nothing and share nothing with advertisers. The site loads no third-party trackers or scripts.",

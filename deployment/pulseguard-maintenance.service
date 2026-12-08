@@ -1,0 +1,11 @@
+[Unit]
+Description=PulseGuard maintenance (retention cleanup)
+After=network.target
+
+[Service]
+Type=oneshot
+User=healthquest
+Group=www-data
+WorkingDirectory=/opt/healthquest
+EnvironmentFile=/etc/healthquest/healthquest.env
+ExecStart=/opt/healthquest/.venv/bin/python /opt/healthquest/scripts/maintenance.py

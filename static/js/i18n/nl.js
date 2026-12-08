@@ -1,9 +1,20 @@
 // Dutch is the primary language. Formal "u" throughout (owner decision, 2026-11-04).
 export default {
+  email: {
+    title: "E-mailverificatie", address: "E-mailadres", code: "Zescijferige code",
+    verify: "Code controleren", send: "Verificatiemail verzenden",
+    sent: "Controleer uw inbox op de code voor", restart: "Code verlopen of kwijt? Begin opnieuw met inloggen of registreren.",
+    verified: "Geverifieerd e-mailadres.", legacy: "Voeg een e-mailadres toe en verifieer het voor incidentele inlogcodes.",
+    smtp_settings: "Uitgaande verificatiemail", smtp_help: "Afzender: no-reply@pulseguard-technologies.nl. Het SMTP-wachtwoord wordt versleuteld opgeslagen en wordt niet opnieuw getoond. Gebruik een apart mailboxwachtwoord. Stel SMTP in voordat registraties worden toegestaan.",
+    smtp_host: "SMTP-server", smtp_port: "SMTP-poort", smtp_password: "Mailboxwachtwoord",
+    save_smtp: "SMTP-instellingen opslaan", test_address: "Testadres", test_button: "Testmail versturen",
+    test_sent: "Testmail verzonden."
+  },
+
   app: { name: "PulseGuard", tagline: "Wat uw horloge meet, op één plek." },
   nav: {
     home: "Overzicht", trends: "Trends", log: "Loggen", goals: "Doelen", history: "Geschiedenis",
-    sharing: "Delen", account: "Account", notifications: "Meldingen", admin: "Beheer", report: "Artsenrapport",
+    friends: "Vrienden", leaderboards: "Ranglijsten", sharing: "Delen", account: "Account", notifications: "Meldingen", admin: "Beheer", report: "Artsenrapport",
     privacy: "Privacy", logout: "Uitloggen", menu: "Menu", more: "Meer", main: "Hoofdmenu", skip: "Naar de inhoud",
     present: "Presentatie", landing: "Over PulseGuard", api: "API",
     watch: "Meer over het horloge", new_tab: "opent in een nieuw tabblad",
@@ -209,6 +220,7 @@ export default {
     viewing: "U kijkt mee met {name}", read_only: "Alleen lezen", back: "Terug naar mijn overzicht",
   },
   account: {
+    alias: "Naam op het openbare klassement (leeg = gebruikersnaam)",
     title: "Account", profile: "Profiel", name: "Naam", username: "Gebruikersnaam", save: "Opslaan", saved: "Opgeslagen.",
     display: "Weergave en taal",
     password: "Wachtwoord", current: "Huidig wachtwoord", new: "Nieuw wachtwoord", change: "Wachtwoord wijzigen",
@@ -235,6 +247,7 @@ export default {
     "admin.password_reset": "Wachtwoord gereset door beheerder",
   },
   notifications: {
+    friend_request: "{name} heeft je een vriendschapsverzoek gestuurd.", friend_accepted: "{name} heeft je verzoek geaccepteerd.", friend_declined: "{name} heeft je verzoek geweigerd.",
     title: "Meldingen", read_all: "Alles als gelezen markeren", empty: "Geen meldingen.", new: "Nieuw",
     alert: "{metric}: {value}", milestone: "Mijlpaal gehaald: {title}", care_granted: "{name} kijkt nu mee",
     friend_request: "Vriendschapsverzoek (oude functie)", general: "Melding",
@@ -270,6 +283,7 @@ export default {
     medical: "PulseGuard is nog geen gecertificeerd medisch hulpmiddel en stelt geen diagnose. Bij pijn op de borst, ernstige benauwdheid of flauwvallen: bel 112, of het alarmnummer van het land waar u bent.",
   },
   auth: {
+    forgot: "Wachtwoord vergeten?", send_reset: "Resetcode verzenden", reset: "Wachtwoord opnieuw instellen", reset_hint: "Als dit e-mailadres bekend is, voer dan de verzonden zescijferige code in.",
     login: "Inloggen", signup: "Account maken", username: "Gebruikersnaam", password: "Wachtwoord", name: "Uw naam",
     no_account: "Nog geen account?", have_account: "Heeft u al een account?",
     consent: "Ik geef toestemming dat PulseGuard mijn gezondheidsgegevens verwerkt om ze aan mij (en aan wie ik uitnodig) te tonen.",
@@ -285,6 +299,16 @@ export default {
     today: "vandaag", yesterday: "gisteren", to: "tot", none: "—", save: "Opslaan",
   },
   err: {
+    mail_not_configured: "E-mailverificatie is nog niet ingesteld. Neem contact op met de beheerder.",
+    email_delivery_failed: "De e-mail kon niet worden verzonden. Controleer het adres of probeer het later opnieuw.",
+    invalid_code: "Onjuiste code. Controleer de zes cijfers.",
+    code_expired: "De code is verlopen. Begin opnieuw voor een nieuwe code.",
+    username_or_email_taken: "Gebruikersnaam of e-mailadres is al in gebruik.",
+    invalid_email: "Vul een geldig e-mailadres in.",
+    wrong_current_password: "Het huidige wachtwoord klopt niet.",
+    missing_password: "Vul het mailboxwachtwoord in.",
+    invalid_host: "Vul een geldige SMTP-server in.",
+    invalid_port: "Kies poort 465 of 587.",
     invalid_credentials: "Gebruikersnaam of wachtwoord klopt niet.",
     rate_limited: "Te veel pogingen. Wacht een paar minuten en probeer het opnieuw.",
     consent_required: "Geef toestemming om verder te gaan.",
@@ -309,6 +333,7 @@ export default {
     out_of_range: "Deze waarde valt buiten het toegestane bereik.",
   },
   privacy: {
+    accept: "Ik ga akkoord", consent_needed: "Lees en accepteer de privacy-informatie om verder te gaan.", retention: "Onvoltooide registraties en verlopen codes worden binnen een dag na afloop verwijderd. Gelezen meldingen: 90 dagen; ongelezen meldingen: 180 dagen. Auditgegevens: 366 dagen (IP-adressen na 90 dagen verwijderd). Ruwe apparaatmetingen: 730 dagen.",
     title: "Privacy en uw gezondheidsgegevens",
     p1: "PulseGuard verwerkt gezondheidsgegevens: hartslag, zuurstof, temperatuur, stappen, slaap, stemming, klachten en medicatie. Dat zijn bijzondere persoonsgegevens. Wij verwerken ze alleen met uw uitdrukkelijke toestemming, om ze aan u te tonen en aan mensen die u zelf uitnodigt.",
     p2: "Wij verkopen niets en delen niets met adverteerders. De site laadt geen trackers of scripts van derden.",

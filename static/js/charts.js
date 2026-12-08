@@ -17,14 +17,23 @@ function niceBounds(values, extra = []) {
   return [min - pad, max + pad];
 }
 
-// x-axis: every weekday for a week or less, otherwise first and last date.
+// Show both weekday and calendar date for short ranges; include the year for long ranges.
 function dayAxis(svg, valid, slot, height) {
   if (valid.length <= 8) {
-    valid.forEach((d, i) => svg.append(h("text", { class: "axis", x: 52 + slot * i + slot / 2, y: height - 6, "text-anchor": "middle" }, day(d.day, { weekday: "short" }))));
+    valid.forEach((d, i) => {
+      const x = 52 + slot * i + slot / 2;
+      svg.append(h("text", { class: "axis", x, y: height - 20, "text-anchor": "middle" },
+        day(d.day, { weekday: "short" })));
+      svg.append(h("text", { class: "axis", x, y: height - 6, "text-anchor": "middle",
+        style: { "font-size": "9px" }, aria: { label: day(d.day) } },
+        day(d.day, { day: "2-digit", month: "2-digit", year: "2-digit" })));
+    });
     return;
   }
-  svg.append(h("text", { class: "axis", x: 52, y: height - 6 }, day(valid[0].day, { day: "numeric", month: "short" })));
-  svg.append(h("text", { class: "axis", x: W - 8, y: height - 6, "text-anchor": "end" }, day(valid[valid.length - 1].day, { day: "numeric", month: "short" })));
+  const fullDate = (iso) => day(iso, { day: "numeric", month: "short", year: "numeric" });
+  svg.append(h("text", { class: "axis", x: 52, y: height - 6 }, fullDate(valid[0].day)));
+  svg.append(h("text", { class: "axis", x: W - 8, y: height - 6, "text-anchor": "end" },
+    fullDate(valid[valid.length - 1].day)));
 }
 
 /** Small trend line for a tile. points: [{x: Date|number, y}] */
@@ -134,7 +143,7 @@ export function rangeChart(days, { metric, unit, band, digits = 0, height = 220 
   if (!valid.length) return h("p", { class: "empty" }, t("trends.empty"));
   const values = valid.flatMap((d) => [d.min ?? d.avg, d.max ?? d.avg]);
   const [lo, hi] = niceBounds(values, band ? [band.low, band.high].filter((v) => v !== undefined) : []);
-  const y = scale(lo, hi, height - 28, 8);
+  const y = scale(lo, hi, height - 38, 8);
   const slot = (W - 60) / valid.length, barW = Math.max(3, Math.min(18, slot * 0.45));
   const avg = valid.reduce((a, d) => a + d.avg, 0) / valid.length;
   const summary = t("trends.summary", { metric: t(`metric.${metric}`), avg: `${num(avg, digits)} ${unit}`, min: `${num(Math.min(...values), digits)} ${unit}`, max: `${num(Math.max(...values), digits)} ${unit}` });
@@ -160,7 +169,7 @@ export function barChart(days, { metric, unit, digits = 0, height = 200, goal, m
   if (!valid.length) return h("p", { class: "empty" }, t("trends.empty"));
   const values = valid.map((d) => d.value);
   const hi = max || niceDomain(0, Math.max(...values, goal || 0) * 1.08 || 1)[1];
-  const y = scale(0, hi, height - 28, 8);
+  const y = scale(0, hi, height - 38, 8);
   const slot = (W - 60) / valid.length, barW = Math.max(3, Math.min(28, slot * 0.6));
   const avg = values.reduce((a, b) => a + b, 0) / values.length;
   const summary = t("trends.summary", { metric: t(`metric.${metric}`), avg: `${num(avg, digits)} ${unit}`, min: `${num(Math.min(...values), digits)} ${unit}`, max: `${num(Math.max(...values), digits)} ${unit}` });

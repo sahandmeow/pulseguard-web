@@ -8,7 +8,7 @@ import json
 import random
 from datetime import date, datetime, timedelta, timezone
 
-from .db import insert, utc_now
+from .db import insert, utc_now, today_utc
 
 # ---------- limits ----------
 
@@ -178,8 +178,10 @@ def serialise_entry(payload: dict, source: str) -> dict:
 
     def number(name, field=None):
         value = payload.get(name)
-        if value in (None, ""):
+        if value is None or value == "":
             return None
+        if isinstance(value, bool):
+            raise ValueError(f"invalid_{name}")
         try:
             result = float(value)
         except (TypeError, ValueError):
@@ -193,7 +195,7 @@ def serialise_entry(payload: dict, source: str) -> dict:
     if entry_time and not (len(entry_time) == 5 and entry_time[2] == ":" and entry_time.replace(":", "").isdigit()):
         raise ValueError("invalid_time")
     return {
-        "entry_date": normalise_date(payload.get("date") or date.today().isoformat()),
+        "entry_date": normalise_date(payload.get("date") or today_utc().isoformat()),
         "entry_time": entry_time,
         "steps": number("steps") or 0,
         "sleep": number("sleep") or 0,
@@ -208,7 +210,15 @@ def serialise_entry(payload: dict, source: str) -> dict:
 
 def store_entry(connection, user_id: int, payload: dict, source: str) -> dict:
     value = serialise_entry(payload, source)
-    insert(connection, "entries", dict(value, user_id=user_id, created_at=utc_now()))
+    client_id = payload.get("client_id") if source == "api" else None
+    if client_id is not None:
+        if not isinstance(client_id, str) or not (1 <= len(client_id) <= 80) or not all(
+                c.isascii() and (c.isalnum() or c in "-_") for c in client_id):
+            raise ValueError("invalid_client_id")
+        if connection.execute("SELECT 1 FROM entries WHERE user_id=? AND client_id=?",
+                              (user_id, client_id)).fetchone():
+            return {"alerts": 0, "duplicate": True}
+    insert(connection, "entries", dict(value, user_id=user_id, client_id=client_id, created_at=utc_now()))
     result = {"alerts": 0}
     if value["bpm"] is not None or value.get("spo2") is not None:
         ts = f"{value['entry_date']}T{(value['entry_time'] or '12:00')}:00"
@@ -217,7 +227,7 @@ def store_entry(connection, user_id: int, payload: dict, source: str) -> dict:
             "INSERT OR IGNORE INTO readings(user_id,device,ts,bpm,spo2,source,created_at) VALUES(?,?,?,?,?,?,?)",
             (user_id, "manual" if source == "human" else "entry", ts, value["bpm"], value.get("spo2"), source, utc_now()),
         )
-        if value["entry_date"] >= (date.today() - timedelta(days=1)).isoformat():
+        if value["entry_date"] >= (today_utc() - timedelta(days=1)).isoformat():
             result["alerts"] = raise_alerts(connection, user_id, reading, get_thresholds(connection, user_id))
     return result
 
@@ -255,7 +265,7 @@ def daily_goals(connection) -> list[dict]:
                 if r["quest_key"] in POOL_BY_KEY]
     selected = list(dict.fromkeys(selected))[:3]
     remaining = [key for key in POOL_BY_KEY if key not in selected]
-    random.Random(date.today().isoformat()).shuffle(remaining)
+    random.Random(today_utc().isoformat()).shuffle(remaining)
     return [POOL_BY_KEY[key] for key in (selected + remaining[: 3 - len(selected)])]
 
 
@@ -270,13 +280,14 @@ def day_totals(connection, user_id: int, day: str) -> dict:
     moods = connection.execute("SELECT COUNT(*) c FROM mood_logs WHERE user_id=? AND substr(ts,1,10)=?", (user_id, day)).fetchone()["c"]
     symptoms = connection.execute("SELECT COUNT(*) c FROM symptom_logs WHERE user_id=? AND substr(ts,1,10)=?", (user_id, day)).fetchone()["c"]
     # A check-in is any manual note of how you are: the measurement form, symptoms or mood.
-    return {"steps": float(entry["steps"]) + float(reading_steps), "sleep": float(entry["sleep"]),
-            "water": float(entry["water"]), "checkins": float(entry["checkins"]) + float(symptoms) + float(moods),
+    return {"steps": min(100000, float(entry["steps"]) + float(reading_steps)),
+            "sleep": min(24, float(entry["sleep"])), "water": min(20, float(entry["water"])),
+            "checkins": float(entry["checkins"]) + float(symptoms) + float(moods),
             "mood_logs": float(moods)}
 
 
 def goal_progress(connection, user_id: int, award: bool) -> list[dict]:
-    today = date.today().isoformat()
+    today = today_utc().isoformat()
     totals = day_totals(connection, user_id, today)
     result = []
     for goal in daily_goals(connection):
@@ -296,14 +307,17 @@ def goal_progress(connection, user_id: int, award: bool) -> list[dict]:
 
 
 def milestones(connection, user_id: int, award: bool) -> list[dict]:
-    totals = connection.execute(
-        "SELECT COALESCE(SUM(steps),0) steps, COALESCE(SUM(sleep),0) sleep, COALESCE(SUM(water),0) water, "
-        "COALESCE(SUM(CASE WHEN COALESCE(source,'human')='human' THEN 1 ELSE 0 END),0) checkins FROM entries WHERE user_id=?",
-        (user_id,)).fetchone()
-    reading_steps = connection.execute("SELECT COALESCE(SUM(steps),0) s FROM readings WHERE user_id=? AND source='api'",
-                                       (user_id,)).fetchone()["s"]
-    all_totals = {"steps": float(totals["steps"]) + float(reading_steps), "sleep": float(totals["sleep"]),
-                  "water": float(totals["water"]), "checkins": float(totals["checkins"]) + checkin_logs(connection, user_id)}
+    # Keep raw measurements intact; cap each day's contribution to rewards.
+    days = connection.execute(
+        "SELECT d, MIN(100000,SUM(s)) steps, MIN(24,SUM(sl)) sleep, MIN(20,SUM(w)) water FROM ("
+        "SELECT entry_date d, COALESCE(steps,0) s, COALESCE(sleep,0) sl, COALESCE(water,0) w "
+        "FROM entries WHERE user_id=? UNION ALL SELECT substr(ts,1,10), COALESCE(steps,0), 0, 0 "
+        "FROM readings WHERE user_id=? AND source='api') GROUP BY d", (user_id, user_id)).fetchall()
+    checkins = connection.execute(
+        "SELECT COUNT(*) FROM entries WHERE user_id=? AND COALESCE(source,'human')='human'",
+        (user_id,)).fetchone()[0]
+    all_totals = {"steps": sum(r["steps"] for r in days), "sleep": sum(r["sleep"] for r in days),
+                  "water": sum(r["water"] for r in days), "checkins": checkins + checkin_logs(connection, user_id)}
     rows = connection.execute("SELECT * FROM long_term_quests WHERE COALESCE(active,1)=1 ORDER BY category,target,id").fetchall()
     out = []
     for row in rows:
@@ -387,7 +401,7 @@ def _next_step(today_kinds: set, daily: list) -> dict:
 
 def goals_overview(connection, user_id: int, daily: list) -> dict:
     """The Doelen page: the last seven days, a recap against the seven before, totals and the next small step."""
-    today = date.today()
+    today = today_utc()
     by_day = activity_by_day(connection, user_id, (today - timedelta(days=13)).isoformat())
     week = []
     for offset in range(6, -1, -1):
@@ -415,8 +429,8 @@ def streak(connection, user_id: int) -> int:
         "SELECT entry_date d FROM entries WHERE user_id=? AND entry_date>=? UNION "
         "SELECT substr(ts,1,10) d FROM readings WHERE user_id=? AND ts>=? UNION "
         "SELECT substr(ts,1,10) d FROM mood_logs WHERE user_id=? AND ts>=?",
-        (user_id, (date.today() - timedelta(days=400)).isoformat(),) * 3)}
-    cursor = date.today()
+        (user_id, (today_utc() - timedelta(days=400)).isoformat(),) * 3)}
+    cursor = today_utc()
     if cursor.isoformat() not in days:
         cursor -= timedelta(days=1)  # today not logged yet doesn't break the streak
     count = 0
@@ -436,6 +450,21 @@ def level_info(xp_value: int) -> dict:
 
 
 # ---------- read models ----------
+
+def awards_due(connection, user_id: int) -> bool:
+    daily = goal_progress(connection, user_id, award=False)
+    day = today_utc().isoformat()
+    completed = {r["achievement_key"] for r in connection.execute(
+        "SELECT achievement_key FROM achievements WHERE user_id=? AND scope='daily' "
+        "AND achievement_key LIKE ?", (user_id, day + ":%"))}
+    if any(goal["complete"] and f"{day}:{goal['key']}" not in completed for goal in daily):
+        return True
+    done = {r["achievement_key"] for r in connection.execute(
+        "SELECT achievement_key FROM achievements WHERE user_id=? AND scope='ltq'", (user_id,))}
+    return any(q["complete"] and str(q["id"]) not in done
+               for q in milestones(connection, user_id, award=False))
+
+
 
 def latest_reading(connection, user_id: int):
     row = connection.execute(
@@ -465,7 +494,7 @@ def parse_times(raw) -> list[str]:
 
 
 def medication_today(connection, user_id: int) -> list[dict]:
-    today = date.today().isoformat()
+    today = today_utc().isoformat()
     meds = connection.execute("SELECT id,name,dose,times_per_day,times FROM medications WHERE user_id=? AND active=1 ORDER BY name",
                               (user_id,)).fetchall()
     out = []
@@ -484,9 +513,9 @@ def medication_today(connection, user_id: int) -> list[dict]:
 def pulse(connection, user_id: int, days: int = 7, buckets: int = 96) -> dict:
     """Heart rate per day as `buckets` averages (15 min each by default), oldest day first, for the Pulse Plot."""
     days = max(1, min(days, 31))
-    start = (date.today() - timedelta(days=days - 1)).isoformat()
+    start = (today_utc() - timedelta(days=days - 1)).isoformat()
     width = 1440 // buckets
-    series = {(date.today() - timedelta(days=offset)).isoformat(): [None] * buckets for offset in range(days)}
+    series = {(today_utc() - timedelta(days=offset)).isoformat(): [None] * buckets for offset in range(days)}
     for row in connection.execute(
         "SELECT substr(ts,1,10) d, (CAST(substr(ts,12,2) AS INTEGER)*60 + CAST(substr(ts,15,2) AS INTEGER)) / ? b, AVG(bpm) v "
         "FROM readings WHERE user_id=? AND ts>=? AND bpm IS NOT NULL GROUP BY d, b", (width, user_id, start)):
@@ -502,7 +531,7 @@ def dashboard(connection, user_id: int, award: bool) -> dict:
     stale = True
     if last_sync:
         stale = parse_ts(last_sync) < now_utc() - timedelta(hours=NO_DATA_HOURS)
-    today = date.today().isoformat()
+    today = today_utc().isoformat()
     hr_today = connection.execute(
         "SELECT MIN(bpm) mn, AVG(bpm) av, MAX(bpm) mx, COUNT(bpm) n FROM readings WHERE user_id=? AND substr(ts,1,10)=? AND bpm IS NOT NULL",
         (user_id, today)).fetchone()
@@ -538,7 +567,7 @@ RANGES = {"24h": 1, "7d": 7, "30d": 30, "90d": 90}
 def trends(connection, user_id: int, range_key: str) -> dict:
     days = RANGES.get(range_key, 7)
     start_dt = now_utc() - timedelta(days=days)
-    start_day = (date.today() - timedelta(days=days - 1)).isoformat()
+    start_day = (today_utc() - timedelta(days=days - 1)).isoformat()
     if range_key == "24h":
         points = [dict(r) for r in connection.execute(
             "SELECT ts,bpm,spo2,temp_c,steps FROM readings WHERE user_id=? AND ts>=? ORDER BY ts", (user_id, iso(start_dt)))]
@@ -565,9 +594,36 @@ def trends(connection, user_id: int, range_key: str) -> dict:
 
 
 def history_page(connection, user_id: int, kind: str, offset: int = 0, limit: int = 60) -> dict:
-    """One page of the combined timeline; fetches offset+limit+1 per source so `has_more` is exact."""
-    rows = history(connection, user_id, kind, offset + limit + 1)
-    return {"items": rows[offset:offset + limit], "has_more": len(rows) > offset + limit, "next_offset": offset + limit}
+    """Merge the sources inside SQLite; fetch only the requested page."""
+    sources = {
+        "checkins": ("SELECT 'checkin' type, entry_date || 'T' || COALESCE(NULLIF(entry_time,''),'00:00') || ':00' ts,"
+                     " id, json_object('id',id,'entry_date',entry_date,'entry_time',entry_time,'steps',steps,"
+                     "'sleep',sleep,'water',water,'weight',weight,'bpm',bpm,'spo2',spo2,'notes',notes,"
+                     "'source',source,'created_at',created_at) data FROM entries WHERE user_id=?"),
+        "symptoms": ("SELECT 'symptom' type, ts, id, json_object('id',id,'ts',ts,'symptoms',symptoms,"
+                     "'custom',custom,'severity',severity,'notes',notes) data FROM symptom_logs WHERE user_id=?"),
+        "mood": ("SELECT 'mood' type, ts, id, json_object('id',id,'ts',ts,'stress',stress,"
+                 "'mood',mood,'notes',notes) data FROM mood_logs WHERE user_id=?"),
+        "medication": ("SELECT 'medication' type, l.ts, l.id, json_object('id',l.id,'ts',l.ts,"
+                       "'status',l.status,'name',m.name,'dose',m.dose) data FROM medication_logs l "
+                       "JOIN medications m ON m.id=l.medication_id WHERE l.user_id=?"),
+        "alerts": ("SELECT 'alert' type, COALESCE(reading_ts,created_at) ts, id, json_object("
+                   "'id',id,'kind',kind,'severity',severity,'value',value,'threshold',threshold,"
+                   "'reading_ts',reading_ts,'created_at',created_at,'acknowledged_at',acknowledged_at)"
+                   " data FROM alerts WHERE user_id=?"),
+    }
+    keys = list(sources) if kind == "all" else [kind]
+    query = " UNION ALL ".join(sources[key] for key in keys)
+    rows = connection.execute(
+        f"SELECT type,ts,data FROM ({query}) ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+        (*([user_id] * len(keys)), limit + 1, offset)).fetchall()
+    items = []
+    for row in rows[:limit]:
+        item = {"type": row["type"], "ts": row["ts"], **json.loads(row["data"])}
+        if item["type"] == "symptom":
+            item["symptoms"] = json.loads(item["symptoms"])
+        items.append(item)
+    return {"items": items, "has_more": len(rows) > limit, "next_offset": offset + limit}
 
 
 def history(connection, user_id: int, kind: str, limit: int = 200) -> list[dict]:

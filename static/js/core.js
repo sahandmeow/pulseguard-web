@@ -20,7 +20,10 @@ export function t(key, vars = {}) {
   };
   let text = pick(DICTS[state.lang]);
   if (typeof text !== "string") text = pick(DICTS.nl);
-  if (typeof text !== "string") return key;
+  if (typeof text !== "string") {
+    if (location.search.includes("debugi18n=1")) console.warn("Missing translation:", key);
+    return key;
+  }
   return text.replace(/\{(\w+)\}/g, (_, name) => (vars[name] ?? `{${name}}`));
 }
 export const locale = () => (state.lang === "en" ? "en-GB" : "nl-NL");

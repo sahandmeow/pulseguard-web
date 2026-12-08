@@ -6,8 +6,10 @@ cd /d "%~dp0"
 if not exist "..\.venv" (
   python -m venv "..\.venv"
 )
-rem Install the requirements only when Flask is missing (a uv-built .venv has no pip of its own).
-"..\.venv\Scripts\python" -c "import flask" 2>nul || "..\.venv\Scripts\python" -m pip install -q -r requirements.txt
+rem Update all dependencies, not only Flask (email needs cryptography too).
+"..\.venv\Scripts\python" -m pip --version >nul 2>&1 || "..\.venv\Scripts\python" -m ensurepip --upgrade
+"..\.venv\Scripts\python" -m pip install -q -r requirements.txt
+if errorlevel 1 goto end
 if not defined PORT set "PORT=5000"
 
 echo.
